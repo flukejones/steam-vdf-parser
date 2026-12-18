@@ -13,8 +13,8 @@ use core::str;
 use crate::binary::byte_reader::{read_u32_le, read_u64_le};
 use crate::binary::options::{InvalidUtf8, ParseOptions};
 use crate::binary::types::{
-    APPINFO_MAGIC_40, APPINFO_MAGIC_41, BinaryType, PACKAGEINFO_MAGIC_39, PACKAGEINFO_MAGIC_40,
-    PACKAGEINFO_MAGIC_BASE,
+    APPINFO_MAGIC_40, APPINFO_MAGIC_41, APPINFO_MAGIC_42, BinaryType, PACKAGEINFO_MAGIC_39,
+    PACKAGEINFO_MAGIC_40, PACKAGEINFO_MAGIC_BASE,
 };
 use crate::error::{Error, Result, with_offset};
 use crate::value::{Obj, Value, Vdf};
@@ -32,6 +32,15 @@ const APPINFO_ENTRY_HEADER_SIZE: usize = APPINFO_HEADER_SIZE + APPINFO_HEADER_AF
 
 /// Offset where VDF data starts within an appinfo entry.
 const APPINFO_VDF_DATA_OFFSET: usize = APPINFO_ENTRY_HEADER_SIZE;
+
+/// Size of the v42 shard header: magic, universe and nine u32 fields.
+const APPINFO_SHARD_HEADER_SIZE: usize = 44;
+
+/// Fixed fields of a v42 index entry: app ID, data offset, data size and summary size.
+const APPINFO_SHARD_ENTRY_SIZE: usize = 16;
+
+/// SHA-1 of the binary data that precedes each app's VDF in a v42 shard.
+const APPINFO_SHARD_HASH_SIZE: usize = 20;
 
 // ===== Helper Functions =====
 
@@ -138,7 +147,7 @@ pub fn parse(input: &[u8]) -> Result<Vdf<'_>> {
 pub fn parse_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>> {
     // Check if this looks like appinfo or packageinfo format (starts with magic)
     if let Some(magic) = read_u32_le(input) {
-        if magic == APPINFO_MAGIC_40 || magic == APPINFO_MAGIC_41 {
+        if magic == APPINFO_MAGIC_40 || magic == APPINFO_MAGIC_41 || magic == APPINFO_MAGIC_42 {
             return parse_appinfo_with(input, options);
         }
         if magic == PACKAGEINFO_MAGIC_39 || magic == PACKAGEINFO_MAGIC_40 {
@@ -206,6 +215,14 @@ pub fn parse_shortcuts_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'
 ///
 /// App entry header is `APPINFO_ENTRY_HEADER_SIZE` (68) bytes.
 ///
+/// A v42 shard (magic 0x0756442A) holds only the apps assigned to it:
+/// - 4 bytes each: Magic, Universe, shard index, shard count, app count, index size, string
+///   count, string table size, data size, CRC32 of index and string table, CRC32 of header
+/// - App index, per app: App ID, data offset, data size, summary size (4 bytes each), then the
+///   summary (change number, last updated, access token, state, SHA1 of text data)
+/// - String table: `string count` null-terminated strings
+/// - Data, per app at its offset: 20-byte SHA1 of binary data, then the VDF data
+///
 /// Uses default [`ParseOptions`] (lossy handling of invalid UTF-8). Use
 /// [`parse_appinfo_with`] to override.
 pub fn parse_appinfo(input: &[u8]) -> Result<Vdf<'_>> {
@@ -241,6 +258,7 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
     };
 
     let (string_table_offset, mut rest) = match magic {
+        APPINFO_MAGIC_42 => return parse_appinfo_shard(input, universe, options),
         APPINFO_MAGIC_40 => (None, &input[8..]),
         APPINFO_MAGIC_41 => {
             let Some(offset) = read_u64_le(&input[8..]) else {
@@ -256,7 +274,7 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
         _ => {
             return Err(Error::InvalidMagic {
                 found: magic,
-                expected: &[APPINFO_MAGIC_40, APPINFO_MAGIC_41],
+                expected: &[APPINFO_MAGIC_40, APPINFO_MAGIC_41, APPINFO_MAGIC_42],
             });
         }
     };
@@ -271,9 +289,11 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
                 actual: input.len() - offset,
             });
         }
+        let (strings, string_count) =
+            ensure_read_u32_le(&input[offset..]).map_err(with_offset(offset))?;
         Some(
-            parse_string_table(&input[offset..], options.invalid_utf8)
-                .map_err(with_offset(offset))?,
+            parse_string_table(strings, string_count as usize, options.invalid_utf8)
+                .map_err(with_offset(offset + 4))?,
         )
     } else {
         None
@@ -363,6 +383,98 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
         format!("appinfo_universe_{}", universe),
         Value::Obj(obj),
     ))
+}
+
+/// Parses one v42 appinfo shard; see [`parse_appinfo`] for the layout.
+fn parse_appinfo_shard(input: &[u8], universe: u32, options: ParseOptions) -> Result<Vdf<'_>> {
+    let truncated = |context, offset: usize, expected: usize| Error::UnexpectedEndOfInput {
+        context,
+        offset,
+        expected,
+        actual: input.len().saturating_sub(offset),
+    };
+    let header = input
+        .first_chunk::<APPINFO_SHARD_HEADER_SIZE>()
+        .ok_or_else(|| truncated("reading appinfo shard header", 0, APPINFO_SHARD_HEADER_SIZE))?;
+    let (app_count, index_size) = (u32_at(header, 16), u32_at(header, 20));
+    let (string_count, string_table_size) = (u32_at(header, 24), u32_at(header, 28));
+    let data_size = u32_at(header, 32);
+
+    let index_start = APPINFO_SHARD_HEADER_SIZE;
+    let strings_start = index_start.saturating_add(index_size);
+    let data_start = strings_start.saturating_add(string_table_size);
+    let data_end = data_start.saturating_add(data_size);
+    if data_end > input.len() {
+        return Err(truncated(
+            "reading appinfo shard sections",
+            index_start,
+            data_end - index_start,
+        ));
+    }
+
+    let string_table = parse_string_table(
+        &input[strings_start..data_start],
+        string_count,
+        options.invalid_utf8,
+    )
+    .map_err(with_offset(strings_start))?;
+    let config = ParseConfig {
+        key_mode: KeyMode::StringTableIndex {
+            string_table: &string_table,
+        },
+        invalid_utf8: options.invalid_utf8,
+    };
+
+    let mut obj = Obj::new();
+    let mut entry = index_start;
+    for _ in 0..app_count {
+        let fields = input[entry..strings_start]
+            .first_chunk::<APPINFO_SHARD_ENTRY_SIZE>()
+            .ok_or_else(|| {
+                truncated(
+                    "reading appinfo shard index entry",
+                    entry,
+                    APPINFO_SHARD_ENTRY_SIZE,
+                )
+            })?;
+        let (app_id, data_offset) = (u32_at(fields, 0), u32_at(fields, 4));
+        let (app_size, summary_size) = (u32_at(fields, 8), u32_at(fields, 12));
+        entry = entry
+            .saturating_add(APPINFO_SHARD_ENTRY_SIZE)
+            .saturating_add(summary_size);
+        if entry > strings_start {
+            return Err(truncated(
+                "reading appinfo shard summary",
+                entry,
+                summary_size,
+            ));
+        }
+
+        let start = data_start.saturating_add(data_offset);
+        let end = start.saturating_add(app_size);
+        if app_size < APPINFO_SHARD_HASH_SIZE || end > data_end {
+            return Err(truncated("reading appinfo shard app data", start, app_size));
+        }
+        let vdf_offset = start + APPINFO_SHARD_HASH_SIZE;
+        let (_rest, app_obj) =
+            parse_object(&input[vdf_offset..end], &config).map_err(with_offset(vdf_offset))?;
+        obj.insert(Cow::Owned(app_id.to_string()), Value::Obj(app_obj));
+    }
+
+    Ok(Vdf::new(
+        format!("appinfo_universe_{}", universe),
+        Value::Obj(obj),
+    ))
+}
+
+/// Reads the little-endian u32 at `offset`, which must leave four bytes in `bytes`.
+fn u32_at<const N: usize>(bytes: &[u8; N], offset: usize) -> usize {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]) as usize
 }
 
 /// Parses an object from binary VDF data.
@@ -691,18 +803,18 @@ fn parse_null_terminated_wstring(
     Ok((&input[i + 2..], string))
 }
 
-/// Parse the string table section (v41 format).
+/// Parse `string_count` null-terminated UTF-8 strings of a string table.
 ///
-/// Returns a `StringTable` containing pre-extracted strings for O(1) lookups.
-///
-/// Format:
-/// - 4 bytes: string_count (little-endian u32)
-/// - Then string_count null-terminated UTF-8 strings
-fn parse_string_table(input: &[u8], invalid_utf8: InvalidUtf8) -> Result<StringTable<'_>> {
-    let (mut rest, string_count) = ensure_read_u32_le(input)?;
-    let string_count = string_count as usize;
-
-    let mut strings = Vec::with_capacity(string_count);
+/// Returns a `StringTable` containing pre-extracted strings for O(1) lookups. v41 stores the
+/// count before the strings; v42 stores it in the shard header.
+fn parse_string_table(
+    input: &[u8],
+    string_count: usize,
+    invalid_utf8: InvalidUtf8,
+) -> Result<StringTable<'_>> {
+    let mut rest = input;
+    // Every string takes at least its terminator, which bounds the reservation.
+    let mut strings = Vec::with_capacity(string_count.min(input.len()));
 
     // Extract each null-terminated string
     for _ in 0..string_count {
@@ -907,6 +1019,54 @@ pub fn parse_packageinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_appinfo_shard() {
+        // One app, 570, whose "appinfo" { "common" { "name" "Dota" } } keys come from the table.
+        let strings: &[u8] = b"appinfo\0common\0name\0";
+        let vdf: &[u8] = &[
+            0x00, 0, 0, 0, 0, // Object "appinfo"
+            0x00, 1, 0, 0, 0, // Object "common"
+            0x01, 2, 0, 0, 0, b'D', b'o', b't', b'a', 0x00, // String "name" "Dota"
+            0x08, 0x08, 0x08, // Object ends
+        ];
+        let data_size = 20 + vdf.len() as u32;
+        let mut shard = Vec::new();
+        for field in [
+            APPINFO_MAGIC_42,
+            1,   // Universe
+            0,   // Shard index
+            256, // Shard count
+            1,   // App count
+            20,  // Index size: one entry and its 4-byte summary
+            3,   // String count
+            strings.len() as u32,
+            data_size,
+            0, // CRC32 of index and string table
+            0, // CRC32 of header
+            570,
+            0, // Data offset
+            data_size,
+            4, // Summary size
+            0, // Summary
+        ] {
+            shard.extend_from_slice(&field.to_le_bytes());
+        }
+        shard.extend_from_slice(strings);
+        shard.extend_from_slice(&[0; 20]); // SHA-1 of binary data
+        shard.extend_from_slice(vdf);
+
+        let vdf = parse_appinfo(&shard).unwrap();
+        assert_eq!(vdf.key(), "appinfo_universe_1");
+        let app = vdf.as_obj().unwrap().get("570").unwrap();
+        assert_eq!(app.get_str(&["appinfo", "common", "name"]), Some("Dota"));
+
+        let truncated = parse_appinfo(&shard[..shard.len() - 1]);
+        assert!(matches!(
+            truncated,
+            Err(Error::UnexpectedEndOfInput { context: "reading appinfo shard sections", .. })
+        ));
+    }
 
     #[test]
     fn test_parse_simple_object() {

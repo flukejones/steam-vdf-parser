@@ -60,6 +60,12 @@ pub const APPINFO_MAGIC_40: u32 = 0x07564428;
 /// This format uses u32 indices into a string table for keys, enabling O(1) lookups.
 pub const APPINFO_MAGIC_41: u32 = 0x07564429;
 
+/// Magic number for appinfo shard format version 42.
+///
+/// Steam splits app info across 256 `appcache/appinfo/appinfo_XX.vdf` shards, each with an app
+/// index and its own string table; parse every shard to cover all apps.
+pub const APPINFO_MAGIC_42: u32 = 0x0756442A;
+
 /// Magic base for packageinfo.vdf format (upper 3 bytes).
 pub const PACKAGEINFO_MAGIC_BASE: u32 = 0x065655;
 

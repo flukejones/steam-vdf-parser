@@ -14,7 +14,8 @@ Supports both text and binary formats used by Steam, including `shortcuts.vdf`, 
 - **`no_std` compatible** — works without the standard library, requires only `alloc`
 - **Zero-copy parsing** — text format returns borrowed strings when possible (no escape sequences)
 - **Binary format support** — parses all Steam binary VDF variants
-- **Version-aware** — handles `appinfo.vdf` v40 (null-terminated keys) and v41 (string table)
+- **Version-aware** — handles `appinfo.vdf` v40 (null-terminated keys) and v41 (string table),
+  and the v42 `appinfo/appinfo_XX.vdf` shards
 - **`serde`-free** — simple, direct data structures with no hidden allocations
 
 ## Usage
@@ -63,7 +64,7 @@ let owned = vdf.into_owned();
 ```rust
 use steam_vdf_parser::{parse_appinfo, parse_packageinfo};
 
-// appinfo.vdf (auto-detects v40/v41)
+// appinfo.vdf or one appinfo_XX.vdf shard (auto-detects v40/v41/v42)
 let data = read_vdf_data_somehow()?;
 let vdf = parse_appinfo(&data)?;
 
@@ -272,6 +273,32 @@ Located at `String Table Offset`:
 |--------|------|-------|-------------|
 | `0x00` | 4 | String Count | Number of strings (little-endian) |
 | `0x04` | - | Strings | Null-terminated UTF-8 strings |
+
+#### Shards (v42)
+
+Steam replaces `appinfo.vdf` with 256 files, `appcache/appinfo/appinfo_00.vdf` to
+`appinfo_ff.vdf`; each holds only its own apps, so parse every shard. All fields are
+little-endian u32:
+
+| Offset | Field | Description |
+|--------|-------|-------------|
+| `0x00` | Magic | `0x0756442A` |
+| `0x04` | Universe | Always `1` (public) |
+| `0x08` | Shard Index | `0` to `255`, the file's hex suffix |
+| `0x0C` | Shard Count | `256` |
+| `0x10` | App Count | Entries in the app index |
+| `0x14` | Index Size | Bytes of the app index |
+| `0x18` | String Count | Strings in the string table |
+| `0x1C` | String Table Size | Bytes of the string table |
+| `0x20` | Data Size | Bytes of app data |
+| `0x24` | Index CRC32 | Over the app index and string table |
+| `0x28` | Header CRC32 | Over the header |
+
+The app index follows the header. Each entry holds the App ID, the data offset and size within
+the data section, and the summary size, followed by that many summary bytes (change number,
+last updated, access token, state and SHA-1 of text data). The string table holds `String
+Count` null-terminated strings without a count prefix. Each app's data is the SHA-1 of its
+binary data followed by the binary VDF, with v41 string-table keys.
 
 ### packageinfo.vdf
 

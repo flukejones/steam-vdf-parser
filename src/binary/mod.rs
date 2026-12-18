@@ -15,4 +15,4 @@ pub use parser::{
     parse, parse_appinfo, parse_appinfo_with, parse_packageinfo, parse_packageinfo_with,
     parse_shortcuts, parse_shortcuts_with, parse_with,
 };
-pub use types::{APPINFO_MAGIC_40, APPINFO_MAGIC_41, BinaryType};
+pub use types::{APPINFO_MAGIC_40, APPINFO_MAGIC_41, APPINFO_MAGIC_42, BinaryType};
