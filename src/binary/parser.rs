@@ -251,7 +251,17 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
                     actual: input.len() - 8,
                 });
             };
-            (Some(offset as usize), &input[16..])
+            // An offset beyond usize is also beyond the input, which is rejected below.
+            let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+            if offset < 16 {
+                return Err(Error::UnexpectedEndOfInput {
+                    context: "reading appinfo header",
+                    offset,
+                    expected: 16,
+                    actual: offset,
+                });
+            }
+            (Some(offset), &input[16..])
         }
         _ => {
             return Err(Error::InvalidMagic {
@@ -268,7 +278,7 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
                 context: "reading string table",
                 offset,
                 expected: 4,
-                actual: input.len() - offset,
+                actual: 0,
             });
         }
         Some(
@@ -334,10 +344,17 @@ pub fn parse_appinfo_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'_>
             });
         };
         let size = size as usize;
+        if size < APPINFO_HEADER_AFTER_SIZE {
+            return Err(Error::UnexpectedEndOfInput {
+                context: "reading app entry header",
+                offset: current_offset + APPINFO_HEADER_SIZE,
+                expected: APPINFO_HEADER_AFTER_SIZE,
+                actual: size,
+            });
+        }
 
         // VDF data starts after the header
-        let vdf_size = size - APPINFO_HEADER_AFTER_SIZE;
-        let vdf_end = APPINFO_VDF_DATA_OFFSET + vdf_size;
+        let vdf_end = APPINFO_HEADER_SIZE.saturating_add(size);
 
         if vdf_end > rest.len() {
             return Err(Error::UnexpectedEndOfInput {
@@ -1260,16 +1277,31 @@ mod tests {
 
     #[test]
     fn test_parse_appinfo_v41_invalid_string_table_offset() {
-        // v41 with string table offset beyond file length
-        let data: &[u8] = &[
-            0x28, 0x44, 0x56, 0x07, // APPINFO_MAGIC_41
-            0x00, 0x00, 0x00, 0x00, // universe
-            0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, // string table offset (255, beyond EOF)
-        ];
+        for (table_offset, expected) in [
+            (4u64, "reading appinfo header"), // Inside the header
+            (255, "reading string table"),    // Beyond EOF
+        ] {
+            let mut data = build_v41_appinfo(b"name");
+            data[8..16].copy_from_slice(&table_offset.to_le_bytes());
+            assert!(matches!(
+                parse_appinfo(&data),
+                Err(Error::UnexpectedEndOfInput { context, .. }) if context == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn test_parse_appinfo_entry_size_below_header() {
+        let mut data = build_v41_appinfo(b"name");
+        data[20..24].copy_from_slice(&59u32.to_le_bytes()); // Size of the first entry
         assert!(matches!(
-            parse_appinfo(data),
-            Err(Error::UnexpectedEndOfInput { .. })
+            parse_appinfo(&data),
+            Err(Error::UnexpectedEndOfInput {
+                context: "reading app entry header",
+                offset: 24,
+                expected: 60,
+                actual: 59,
+            })
         ));
     }
 
