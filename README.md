@@ -292,13 +292,14 @@ little-endian u32:
 | `0x1C` | String Table Size | Bytes of the string table |
 | `0x20` | Data Size | Bytes of app data |
 | `0x24` | Index CRC32 | Over the app index and string table |
-| `0x28` | Header CRC32 | Over the header |
+| `0x28` | Header CRC32 | Over the 40 header bytes before it |
 
 The app index follows the header. Each entry holds the App ID, the data offset and size within
 the data section, and the summary size, followed by that many summary bytes (change number,
 last updated, access token, state and SHA-1 of text data). The string table holds `String
 Count` null-terminated strings without a count prefix. Each app's data is the SHA-1 of its
-binary data followed by the binary VDF, with v41 string-table keys.
+binary data followed by the binary VDF, with v41 string-table keys. A shard that does not match
+its checksums is an error.
 
 ### packageinfo.vdf
 

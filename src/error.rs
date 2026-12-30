@@ -67,6 +67,14 @@ pub enum Error {
         actual: usize,
     },
 
+    /// Data does not match the checksum stored with it.
+    ChecksumMismatch {
+        /// Description of the data that was checked.
+        context: &'static str,
+        /// Offset in the input where that data starts.
+        offset: usize,
+    },
+
     /// Invalid UTF-8 sequence in binary data.
     InvalidUtf8 {
         /// Offset where the error occurred.
@@ -140,6 +148,9 @@ impl fmt::Display for Error {
                     offset, context, expected, actual
                 )
             }
+            Error::ChecksumMismatch { context, offset } => {
+                write!(f, "Checksum mismatch in {} at offset {}", context, offset)
+            }
             Error::InvalidUtf8 { offset } => {
                 write!(f, "Invalid UTF-8 sequence at offset {}", offset)
             }
@@ -180,6 +191,7 @@ impl Error {
     fn with_offset(mut self, base: usize) -> Self {
         match &mut self {
             Error::UnexpectedEndOfInput { offset, .. } => *offset += base,
+            Error::ChecksumMismatch { offset, .. } => *offset += base,
             Error::InvalidUtf8 { offset } => *offset += base,
             Error::InvalidUtf16 { offset, .. } => *offset += base,
             Error::UnknownType { offset, .. } => *offset += base,

@@ -10,6 +10,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str;
 
+use sha1::{Digest as _, Sha1};
+
 use crate::binary::byte_reader::{read_u32_le, read_u64_le};
 use crate::binary::options::{InvalidUtf8, ParseOptions};
 use crate::binary::types::{
@@ -217,11 +219,14 @@ pub fn parse_shortcuts_with(input: &[u8], options: ParseOptions) -> Result<Vdf<'
 ///
 /// A v42 shard (magic 0x0756442A) holds only the apps assigned to it:
 /// - 4 bytes each: Magic, Universe, shard index, shard count, app count, index size, string
-///   count, string table size, data size, CRC32 of index and string table, CRC32 of header
+///   count, string table size, data size, CRC32 of index and string table, CRC32 of the header
+///   fields before it
 /// - App index, per app: App ID, data offset, data size, summary size (4 bytes each), then the
 ///   summary (change number, last updated, access token, state, SHA1 of text data)
 /// - String table: `string count` null-terminated strings
 /// - Data, per app at its offset: 20-byte SHA1 of binary data, then the VDF data
+///
+/// A shard that does not match its checksums is an [`Error::ChecksumMismatch`].
 ///
 /// Uses default [`ParseOptions`] (lossy handling of invalid UTF-8). Use
 /// [`parse_appinfo_with`] to override.
@@ -396,6 +401,10 @@ fn parse_appinfo_shard(input: &[u8], universe: u32, options: ParseOptions) -> Re
     let header = input
         .first_chunk::<APPINFO_SHARD_HEADER_SIZE>()
         .ok_or_else(|| truncated("reading appinfo shard header", 0, APPINFO_SHARD_HEADER_SIZE))?;
+    let mismatch = |context, offset| Error::ChecksumMismatch { context, offset };
+    if crc32fast::hash(&header[..40]) as usize != u32_at(header, 40) {
+        return Err(mismatch("appinfo shard header", 0));
+    }
     let (app_count, index_size) = (u32_at(header, 16), u32_at(header, 20));
     let (string_count, string_table_size) = (u32_at(header, 24), u32_at(header, 28));
     let data_size = u32_at(header, 32);
@@ -409,6 +418,12 @@ fn parse_appinfo_shard(input: &[u8], universe: u32, options: ParseOptions) -> Re
             "reading appinfo shard sections",
             index_start,
             data_end - index_start,
+        ));
+    }
+    if crc32fast::hash(&input[index_start..data_start]) as usize != u32_at(header, 36) {
+        return Err(mismatch(
+            "appinfo shard index and string table",
+            index_start,
         ));
     }
 
@@ -456,8 +471,11 @@ fn parse_appinfo_shard(input: &[u8], universe: u32, options: ParseOptions) -> Re
             return Err(truncated("reading appinfo shard app data", start, app_size));
         }
         let vdf_offset = start + APPINFO_SHARD_HASH_SIZE;
-        let (_rest, app_obj) =
-            parse_object(&input[vdf_offset..end], &config).map_err(with_offset(vdf_offset))?;
+        let vdf_data = &input[vdf_offset..end];
+        if Sha1::digest(vdf_data).as_slice() != &input[start..vdf_offset] {
+            return Err(mismatch("appinfo shard app data", start));
+        }
+        let (_rest, app_obj) = parse_object(vdf_data, &config).map_err(with_offset(vdf_offset))?;
         obj.insert(Cow::Owned(app_id.to_string()), Value::Obj(app_obj));
     }
 
@@ -1042,8 +1060,8 @@ mod tests {
             3,   // String count
             strings.len() as u32,
             data_size,
-            0, // CRC32 of index and string table
-            0, // CRC32 of header
+            0x2b11_4c88, // CRC32 of index and string table
+            0x526f_9054, // CRC32 of the header fields before it
             570,
             0, // Data offset
             data_size,
@@ -1053,7 +1071,11 @@ mod tests {
             shard.extend_from_slice(&field.to_le_bytes());
         }
         shard.extend_from_slice(strings);
-        shard.extend_from_slice(&[0; 20]); // SHA-1 of binary data
+        // SHA-1 of binary data
+        shard.extend_from_slice(&[
+            0xe1, 0x1b, 0x4a, 0x9a, 0x12, 0xbd, 0x2a, 0x99, 0x31, 0x1d, 0x5a, 0x72, 0xa4, 0xae,
+            0x5e, 0x09, 0xf6, 0x07, 0x8e, 0xcd,
+        ]);
         shard.extend_from_slice(vdf);
 
         let vdf = parse_appinfo(&shard).unwrap();
@@ -1064,8 +1086,27 @@ mod tests {
         let truncated = parse_appinfo(&shard[..shard.len() - 1]);
         assert!(matches!(
             truncated,
-            Err(Error::UnexpectedEndOfInput { context: "reading appinfo shard sections", .. })
+            Err(Error::UnexpectedEndOfInput {
+                context: "reading appinfo shard sections",
+                ..
+            })
         ));
+
+        // Each damaged byte leaves a shard that still parses without its checksums.
+        for (damaged, covered) in [
+            (8, "appinfo shard header"),                  // Shard index
+            (44, "appinfo shard index and string table"), // App ID
+            (64, "appinfo shard index and string table"), // First letter of "appinfo"
+            (shard.len() - 8, "appinfo shard app data"),  // First letter of "Dota"
+        ] {
+            let mut shard = shard.clone();
+            shard[damaged] ^= 1;
+            let result = parse_appinfo(&shard);
+            assert!(
+                matches!(result, Err(Error::ChecksumMismatch { context, .. }) if context == covered),
+                "byte {damaged}: {result:?}"
+            );
+        }
     }
 
     #[test]
